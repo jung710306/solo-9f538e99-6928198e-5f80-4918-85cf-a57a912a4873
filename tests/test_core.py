@@ -20,6 +20,7 @@ if str(ROOT) not in sys.path:
 from app.core import (  # noqa: E402
     ACK_NONE,
     DIMS,
+    StaleQueryError,
     WorkerCompressor,
     brute_force_global_topk,
     decode_query,
@@ -168,6 +169,115 @@ def test_byte_budget_story_k4() -> None:
     print("ok test_byte_budget_story_k4", {k: est[k] for k in (
         "sparse_round_bytes_planned", "sparse_round_bytes_steady",
         "full_gradient_report_bytes_both", "cap_recommended")})
+
+
+def test_stale_round_rejected_and_candidate_preserved() -> None:
+    # 场景：原查询超时后重试轮与下一轮已提交，迟到的原查询（更小轮号）必须被
+    # 拒绝；残量、待确认候选、最新轮号全部不变，最新轮号不回退。
+    c0, _ = _toy_compressors()
+    z = np.zeros(4)
+    w1 = np.array([0.5, 0.0, 0.0, 0.0])
+
+    # 第 0 轮（epoch=0）
+    c0.serve_query(round_id=0, ack_round=ACK_NONE, ack_dims=[], k=1, weights=z, epoch=0)
+    # 同轮重试（允许换 K）：幂等接受，最新轮号仍为 0，梯度再算一次
+    c0.serve_query(round_id=0, ack_round=ACK_NONE, ack_dims=[], k=2, weights=z, epoch=0)
+    assert c0.latest_round == 0 and c0.rounds_served == 2 and c0.gradient_computes == 2
+    pending_after_retry = c0._pending_candidate.copy()
+
+    # 第 1 轮查询带来第 0 轮 ack=[0]，残量推进、最新轮号升到 1
+    c0.serve_query(round_id=1, ack_round=0, ack_dims=[0], k=1, weights=w1, epoch=0)
+    assert c0.latest_round == 1 and c0.applied_ack_round == 0 and c0.ack_applied_count == 1
+    residual_after_r1 = c0.residual.copy()
+    pending_after_r1 = c0._pending_candidate.copy()
+
+    # 迟到的第 0 轮原查询此时才送达：必须拒绝，状态逐项不变
+    try:
+        c0.serve_query(round_id=0, ack_round=ACK_NONE, ack_dims=[], k=1, weights=z, epoch=0)
+        raise AssertionError("迟到的旧轮号查询应当抛 StaleQueryError")
+    except StaleQueryError as exc:
+        assert exc.kind == "stale_round" and exc.round_id == 0 and exc.latest_round == 1
+    assert c0.latest_round == 1
+    assert np.allclose(c0.residual, residual_after_r1)
+    assert np.allclose(c0._pending_candidate, pending_after_r1)
+    assert c0.applied_ack_round == 0 and c0.ack_applied_count == 1
+    assert c0.rounds_served == 3  # 拒绝不计入服务轮数
+    # 重试时缓存的候选未被迟到查询顶掉
+    assert not np.allclose(pending_after_r1, pending_after_retry)
+
+    # 同轮 ack 重放（第 1 轮再试一次，携带相同 ack）：只结算一次
+    c0.serve_query(round_id=1, ack_round=0, ack_dims=[0], k=2, weights=w1, epoch=0)
+    assert c0.ack_applied_count == 1 and c0.applied_ack_round == 0
+    assert c0.latest_round == 1
+    print("ok test_stale_round_rejected_and_candidate_preserved")
+
+
+def test_stale_epoch_rejected_even_with_larger_round() -> None:
+    # 场景：reset 之后，旧训练的查询即使轮号更大也必须拒绝；
+    # 新训练从轮号 0 重新开始，最新轮号不允许被旧查询带大/回退。
+    c0, _ = _toy_compressors()
+    z = np.zeros(4)
+    c0.serve_query(round_id=0, ack_round=ACK_NONE, ack_dims=[], k=1, weights=z, epoch=0)
+    c0.serve_query(round_id=1, ack_round=0, ack_dims=[0], k=1, weights=z, epoch=0)
+    assert c0.epoch == 0 and c0.latest_round == 1
+
+    # 协调端 reset：推进到 epoch=1，状态清零
+    c0.reset_state(epoch=1)
+    assert c0.epoch == 1 and c0.latest_round == -1
+    assert np.allclose(c0.residual, np.zeros(4)) and c0.rounds_served == 0
+
+    # 旧训练（epoch=0）的迟到查询，轮号 5 比当前最新轮号大，仍然拒绝
+    try:
+        c0.serve_query(round_id=5, ack_round=4, ack_dims=[], k=1, weights=z, epoch=0)
+        raise AssertionError("旧 epoch 的查询即使轮号更大也应拒绝")
+    except StaleQueryError as exc:
+        assert exc.kind == "stale_epoch" and exc.round_id == 5 and exc.latest_epoch == 1
+    assert c0.latest_round == -1 and c0.rounds_served == 0
+    assert np.allclose(c0.residual, np.zeros(4))
+
+    # 本端单独 reset（不带 epoch）时代号自增，旧查询同样失效
+    c0.reset_state()
+    assert c0.epoch == 2 and c0.latest_round == -1
+    try:
+        c0.serve_query(round_id=0, ack_round=ACK_NONE, ack_dims=[], k=1, weights=z, epoch=1)
+        raise AssertionError("自增 epoch 后旧代号查询应拒绝")
+    except StaleQueryError as exc:
+        assert exc.kind == "stale_epoch"
+
+    # 新代号的正常轮次可继续
+    c0.serve_query(round_id=0, ack_round=ACK_NONE, ack_dims=[], k=1, weights=z, epoch=2)
+    assert c0.latest_round == 0 and c0.rounds_served == 1
+    print("ok test_stale_epoch_rejected_even_with_larger_round")
+
+
+def test_same_round_k_change_retry_and_ack_once() -> None:
+    # 场景：同一步超时后改 K 重试，卡端按新 K 回报；实际梯度计算次数如实增加，
+    # 上一轮 ack 只结算一次，残量不重复推进。
+    c0, c1 = _toy_compressors()
+    z = np.zeros(4)
+    # 第 0 轮：c0 候选 [-1,0,0,0]，c1 候选 [0,-0.5,0,0]；全局 K=1 选 (0,0)
+    items_k1, _, cand0 = c0.serve_query(
+        round_id=0, ack_round=ACK_NONE, ack_dims=[], k=1, weights=z, epoch=0)
+    c1.serve_query(round_id=0, ack_round=ACK_NONE, ack_dims=[], k=1, weights=z, epoch=0)
+    assert len(items_k1) == 1 and items_k1[0][0] == 0
+    # 第 1 轮先以 K=1 处理（c0 的 ack=[0]，入选维清零 => 残量为全 0），
+    # 随后协调端改 K=3 重试同一轮
+    c0.serve_query(round_id=1, ack_round=0, ack_dims=[0], k=1, weights=z, epoch=0)
+    items_k3, _, _ = c0.serve_query(
+        round_id=1, ack_round=0, ack_dims=[0], k=3, weights=z, epoch=0)
+    assert len(items_k3) == 3                       # 按新 K 回报
+    assert c0.gradient_computes == 3                # 三次真实计算
+    assert c0.ack_applied_count == 1                # ack 只结算一次
+    assert c0.latest_round == 1 and c0.rounds_served == 3
+    # 残量只由第一次 ack 应用决定（dim0 清零），重试不重复推进
+    assert np.allclose(c0.residual, np.zeros(4))
+
+    # c1 在第 0 轮无入选维：空 ack 把整份候选留作残量，重放空 ack 也只结算一次
+    c1.serve_query(round_id=1, ack_round=0, ack_dims=[], k=1, weights=z, epoch=0)
+    r_before = c1.residual.copy()
+    c1.serve_query(round_id=1, ack_round=0, ack_dims=[], k=2, weights=z, epoch=0)
+    assert c1.ack_applied_count == 1 and np.allclose(c1.residual, r_before)
+    print("ok test_same_round_k_change_retry_and_ack_once")
 
 
 def _run_all() -> int:

@@ -50,6 +50,9 @@ WORKER_URLS: list[str] = [
     os.environ.get("SCT_WORKER1_URL", "http://worker1:8000").rstrip("/"),
 ]
 DEFAULT_CAP = int(os.environ.get("SCT_DEFAULT_CAP", "1250"))
+# 单次梯度交换的 HTTP 超时；本地延迟注入测试可用 SCT_HTTP_TIMEOUT 调小
+HTTP_TIMEOUT = float(os.environ.get("SCT_HTTP_TIMEOUT", "10"))
+HTTP_CONNECT_TIMEOUT = float(os.environ.get("SCT_HTTP_CONNECT_TIMEOUT", "5"))
 
 
 def _now_iso() -> str:
@@ -86,6 +89,9 @@ class CoordinatorState:
         self.w: np.ndarray = np.zeros(DIMS, dtype=np.float64)
         self.step: int = 0
         self.seq: int = 0
+        # 训练代号：每次 reset 单调 +1，随梯度查询经 X-SCT-Epoch 头下发，
+        # 卡端据此拒绝上一代训练的所有迟到查询（即使其轮号更大）。
+        self.epoch: int = 0
         self.history: list[dict[str, Any]] = []
         self.last_selection: list[dict[str, Any]] = []
         # 上一已提交轮次中，每端被全局选中的维号（搭在下一轮查询里作为 ack）
@@ -102,6 +108,7 @@ class CoordinatorState:
             "k": self.k,
             "max_payload_bytes": self.cap,
             "learning_rate": self.lr,
+            "epoch": self.epoch,
             "dims": DIMS,
             "worker_count": WORKER_COUNT,
             "k_max": K_MAX,
@@ -111,23 +118,38 @@ class CoordinatorState:
 
 state = CoordinatorState()
 
-app = FastAPI(
-    title="传感器标定 · 双端 Top-K 稀疏训练协调端",
-    description=(
-        "两张卡（两个独立 worker 进程）合训 64 维线性回归传感器标定模型。"
-        "在 /docs 中先调用 **POST /v1/config** 填写全局 K 与通信净荷字节上限，"
-        "再调用 **POST /v1/round** 执行一轮；用 **GET /v1/state** 查步号/权重/入选项，"
-        "用 **POST /v1/control/disconnect** 模拟一端失联。"
-    ),
-    version="1.0.0",
-)
+try:
+    app = FastAPI(
+        title="传感器标定 · 双端 Top-K 稀疏训练协调端",
+        description=(
+            "两张卡（两个独立 worker 进程）合训 64 维线性回归传感器标定模型。"
+            "在 /docs 中先调用 **POST /v1/config** 填写全局 K 与通信净荷字节上限，"
+            "再调用 **POST /v1/round** 执行一轮；用 **GET /v1/state** 查步号/权重/入选项，"
+            "用 **POST /v1/control/disconnect** 模拟一端失联。"
+        ),
+        version="1.1.0",
+        telemetry={"tracing": False, "metrics": False, "logs": False},
+    )
+except TypeError:  # 旧版 FastAPI 无 telemetry 参数
+    app = FastAPI(
+        title="传感器标定 · 双端 Top-K 稀疏训练协调端",
+        description=(
+            "两张卡（两个独立 worker 进程）合训 64 维线性回归传感器标定模型。"
+            "在 /docs 中先调用 **POST /v1/config** 填写全局 K 与通信净荷字节上限，"
+            "再调用 **POST /v1/round** 执行一轮；用 **GET /v1/state** 查步号/权重/入选项，"
+            "用 **POST /v1/control/disconnect** 模拟一端失联。"
+        ),
+        version="1.1.0",
+    )
 http_client: httpx.AsyncClient | None = None
 
 
 @app.on_event("startup")
 async def _startup() -> None:
     global http_client
-    http_client = httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=5.0))
+    http_client = httpx.AsyncClient(
+        timeout=httpx.Timeout(HTTP_TIMEOUT, connect=HTTP_CONNECT_TIMEOUT)
+    )
 
 
 @app.on_event("shutdown")
@@ -161,6 +183,7 @@ def root() -> dict[str, Any]:
             "disconnect": "POST /v1/control/disconnect",
             "reconnect": "POST /v1/control/reconnect",
             "reset": "POST /v1/control/reset",
+            "hold_note": "延迟注入（暂扣查询/回报）在 worker 侧：POST {worker}/v1/control/hold",
         },
         "workers": WORKER_URLS,
     }
@@ -169,7 +192,8 @@ def root() -> dict[str, Any]:
 @app.get("/health", tags=["信息"])
 def health() -> dict[str, Any]:
     return {"status": "ok", "service": "sensor-coordinator", "step": state.step,
-            "k": state.k, "max_payload_bytes": state.cap, "busy": state.busy}
+            "epoch": state.epoch, "k": state.k, "max_payload_bytes": state.cap,
+            "busy": state.busy}
 
 
 @app.get("/v1/config", tags=["配置"])
@@ -212,6 +236,7 @@ def get_state() -> dict[str, Any]:
     failed = [r for r in state.history if r.get("status") == "failed"]
     return {
         "step": state.step,
+        "epoch": state.epoch,
         "k": state.k,
         "max_payload_bytes": state.cap,
         "learning_rate": state.lr,
@@ -295,15 +320,23 @@ async def reset_all() -> dict[str, Any]:
     """把协调端与两个 worker 全部恢复到初始状态（步号 0、零权重、残量清零、计数清零）。
 
     保留当前 K 与字节上限配置；同时解除所有失联标志。便于自测重复执行。
+    训练代号 epoch 先在协调端单调 +1 并随重置请求下发，使 reset 前所有
+    在途（或之后才迟到）的旧训练查询在卡端一律失效——即使旧查询轮号更大。
     """
     async with state.lock:
         client = _client()
+        state.epoch += 1
+        new_epoch = state.epoch
         worker_results: dict[str, Any] = {}
         for i in (0, 1):
             try:
-                resp = await client.post(f"{WORKER_URLS[i]}/v1/control/reset", json={}, timeout=5.0)
+                resp = await client.post(
+                    f"{WORKER_URLS[i]}/v1/control/reset",
+                    json={"epoch": new_epoch}, timeout=5.0,
+                )
                 worker_results[str(i)] = {"ok": resp.status_code == 200,
-                                           "http_status": resp.status_code}
+                                           "http_status": resp.status_code,
+                                           "epoch": new_epoch}
             except httpx.HTTPError as exc:
                 worker_results[str(i)] = {"ok": False, "error": type(exc).__name__}
         state.w = np.zeros(DIMS, dtype=np.float64)
@@ -315,8 +348,8 @@ async def reset_all() -> dict[str, Any]:
         state.last_loss = None
         state.total_comm_bytes = 0
         state.busy = False
-        return {"ok": True, "coordinator_reset": True, "workers": worker_results,
-                "config": state.config_dict()}
+        return {"ok": True, "coordinator_reset": True, "epoch": new_epoch,
+                "workers": worker_results, "config": state.config_dict()}
 
 
 # ---------------------------------------------------------------------------
@@ -324,7 +357,8 @@ async def reset_all() -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 async def _exchange_one(
-    client: httpx.AsyncClient, worker_id: int, query_bytes: bytes, round_id: int
+    client: httpx.AsyncClient, worker_id: int, query_bytes: bytes, round_id: int,
+    epoch: int,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, list[dict[str, Any]], int]:
     """与单个 worker 完成一次梯度查询/回报。
 
@@ -339,7 +373,11 @@ async def _exchange_one(
         resp = await client.post(
             url,
             content=query_bytes,
-            headers={"Content-Type": "application/octet-stream", "X-SCT-Round": str(round_id)},
+            headers={
+                "Content-Type": "application/octet-stream",
+                "X-SCT-Round": str(round_id),
+                "X-SCT-Epoch": str(epoch),
+            },
         )
     except httpx.HTTPError as exc:
         # 连接失败/超时：查询正文已按固定尺寸构造；线上无响应正文。
@@ -358,9 +396,17 @@ async def _exchange_one(
     total = q_len + r_len
 
     if resp.status_code != 200:
+        # 409 stale_round / 410 stale_epoch：卡端主动拒绝迟到查询，状态未变
+        err_type = "worker_refused"
+        try:
+            payload = resp.json()
+        except Exception:
+            payload = None
+        if isinstance(payload, dict) and payload.get("error") in ("stale_round", "stale_epoch"):
+            err_type = str(payload["error"])
         return None, {
             "worker": worker_id, "http_status": resp.status_code,
-            "type": "worker_refused", "body": resp.text[:300],
+            "type": err_type, "body": resp.text[:300],
         }, ledger, total
 
     try:
@@ -397,6 +443,7 @@ async def run_round() -> dict[str, Any]:
         rec: dict[str, Any] = {
             "seq": seq,
             "round": round_id,
+            "epoch": state.epoch,
             "status": "failed",
             "reason": None,
             "k": k,
@@ -452,7 +499,7 @@ async def run_round() -> dict[str, Any]:
 
             for i in (0, 1):
                 report, err, ledger, added = await _exchange_one(
-                    client, i, query_bytes[i], round_id
+                    client, i, query_bytes[i], round_id, state.epoch
                 )
                 rec["messages"].extend(ledger)
                 actual += added
@@ -465,10 +512,13 @@ async def run_round() -> dict[str, Any]:
             state.total_comm_bytes += actual
 
             if failure is not None:
+                ftype = failure.get("type")
                 rec["reason"] = (
-                    "quota_exceeded" if failure.get("type") == "quota_exceeded"
-                    else "worker_unreachable" if failure.get("type") in ("worker_unreachable", "worker_refused")
-                    else failure.get("type", "round_failed")
+                    "quota_exceeded" if ftype == "quota_exceeded"
+                    else "stale_round_rejected" if ftype == "stale_round"
+                    else "stale_epoch_rejected" if ftype == "stale_epoch"
+                    else "worker_unreachable" if ftype in ("worker_unreachable", "worker_refused")
+                    else ftype or "round_failed"
                 )
                 rec["error"] = failure
                 rec["note"] = (

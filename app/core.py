@@ -49,6 +49,28 @@ TRUE_WEIGHT_SEED = 20241204
 
 ACK_NONE = 0xFFFFFFFF      # 查询帧中 ack_round 的“无确认”哨兵
 
+
+class StaleQueryError(Exception):
+    """落后/失效查询拒绝：轮号落后于卡端最新轮号，或训练代号（epoch）不匹配。
+
+    ``kind``：
+    - ``stale_epoch``：查询来自上一代训练（reset 之后的旧查询，即使轮号更大也拒绝）；
+    - ``stale_round``：查询轮号落后于本端已处理的最新轮号。
+    拒绝时卡端状态（残量、待确认候选、最新轮号）一律不变。
+    """
+
+    def __init__(self, kind: str, *, round_id: int, latest_round: int,
+                 epoch: int, latest_epoch: int) -> None:
+        self.kind = kind
+        self.round_id = int(round_id)
+        self.latest_round = int(latest_round)
+        self.epoch = int(epoch)
+        self.latest_epoch = int(latest_epoch)
+        super().__init__(
+            f"{kind}: query(epoch={epoch}, round={round_id}) 被拒绝，"
+            f"卡端当前 epoch={latest_epoch}, latest_round={latest_round}"
+        )
+
 MAGIC_QUERY = b"GCQ1"       # gradient query 帧
 MAGIC_REPORT = b"GCR1"      # gradient report 帧
 
@@ -375,6 +397,13 @@ class WorkerCompressor:
     线程/协程模型：FastAPI 异步端点中所有 NumPy 计算都是同步短块，事件循环内
     不会在一次 ``serve_query`` 中途交错，因此这里不加锁也能保证轮次串行语义
     （协调端另有 asyncio.Lock 保证同一时刻只有一轮）。
+
+    轮次防错乱（修复超时迟到查询顶掉候选的问题）：
+    - ``epoch`` 为训练代号，协调端每次 reset 单调 +1 并经 HTTP 头下发；
+      非当前 epoch 的查询（上一代训练的迟到查询，**即使轮号更大**）一律拒绝。
+    - ``latest_round`` 记录本端已接受的最新轮号，**只能单调递增、不能回退**；
+      ``round_id < latest_round`` 的迟到查询一律拒绝，残量与待确认候选原样保留。
+    - ``round_id == latest_round`` 视为同一轮的重试（允许换 K），幂等重放。
     """
 
     def __init__(self, worker_id: int, x: np.ndarray, y: np.ndarray, dims: int = DIMS):
@@ -382,16 +411,34 @@ class WorkerCompressor:
         self.x = x
         self.y = y
         self.dims = dims
-        self.reset_state()
+        self.epoch = 0
+        self._reset_fields()
 
-    def reset_state(self) -> None:
-        """恢复到初始状态：残量清零、缓存清空、计数清零、链路恢复。"""
+    def reset_state(self, epoch: int | None = None) -> None:
+        """恢复到初始状态：残量清零、缓存清空、计数清零、链路恢复。
+
+        ``epoch`` 给定时切换到指定训练代号（协调端 reset 下发）；
+        不给定时代号 +1（本端单独重置时也要让旧训练的在途查询全部失效）。
+        任何情况下最新轮号都回到 -1，绝不回退到一个更旧的代号。
+        """
+        if epoch is None:
+            self.epoch = int(self.epoch) + 1
+        else:
+            self.epoch = max(int(self.epoch), int(epoch))
+        self._reset_fields()
+
+    def _reset_fields(self) -> None:
         self.residual = np.zeros(self.dims, dtype=np.float64)
         self.offline = False
         self.rounds_served = 0
+        self.gradient_computes = 0
+        self.ack_applied_count = 0
         self.rx_bytes = 0
         self.tx_bytes = 0
+        self.stale_rejected = 0
+        self.stale_rejected_bytes = 0
         self.last_loss: float | None = None
+        self.latest_round: int = -1
         self.last_round_id: int | None = None
         self.last_candidate: np.ndarray | None = None
         self._pending_round = -1
@@ -422,23 +469,51 @@ class WorkerCompressor:
                 new_r[d] = 0.0
         self.residual = new_r
         self.applied_ack_round = ack_round
+        self.ack_applied_count += 1
+
+    # -- 轮次守卫：拒绝迟到查询，最新轮号不回退，残量/候选原样保留 -----------
+
+    def reject_if_stale(self, *, epoch: int, round_id: int) -> None:
+        """失效查询守卫。命中即抛 :class:`StaleQueryError`，不改动任何状态。
+
+        1. 训练代号不匹配（reset 后的旧训练查询，轮号再大也拒绝）；
+        2. 轮号落后于本端最新轮号（重试轮/下一轮已提交后的迟到原查询）。
+        同轮号重试（``round_id == latest_round``）放行，允许改 K 重算。
+        """
+        if int(epoch) != self.epoch:
+            raise StaleQueryError(
+                "stale_epoch", round_id=int(round_id), latest_round=self.latest_round,
+                epoch=int(epoch), latest_epoch=self.epoch,
+            )
+        if int(round_id) < self.latest_round:
+            raise StaleQueryError(
+                "stale_round", round_id=int(round_id), latest_round=self.latest_round,
+                epoch=int(epoch), latest_epoch=self.epoch,
+            )
 
     # -- 处理一轮梯度查询（纯计算 + 合法 ack 推进，不做任何轮次提交） -------
 
     def serve_query(
         self, *, round_id: int, ack_round: int, ack_dims: Sequence[int], k: int,
-        weights: np.ndarray | Sequence[float],
+        weights: np.ndarray | Sequence[float], epoch: int | None = None,
     ) -> tuple[list[tuple[int, float]], float, np.ndarray]:
         """返回 ``(本地 Top-K 条目, 本端损失, 完整候选 c)``。
 
-        注意：本方法不修改“当前轮”的残量；残量只在入口处应用上一已提交轮的
-        ack。当前轮候选缓存到 ``_pending_candidate``，供下一轮 ack 使用。
+        入口先做轮次守卫：旧 epoch 或落后轮号的查询直接抛
+        :class:`StaleQueryError`，残量与待确认候选原样保留、最新轮号不回退。
+        通过守卫后，残量只在入口处应用上一已提交轮的 ack（同轮重试时
+        ``applied_ack_round`` 去重保证只结算一次）；当前轮候选缓存到
+        ``_pending_candidate``，供下一轮 ack 使用。同轮号重试允许换 K，
+        卡端按新 K 回报。
         """
+        if epoch is not None:
+            self.reject_if_stale(epoch=int(epoch), round_id=int(round_id))
         self._apply_ack(int(ack_round), ack_dims)
         w = np.asarray(weights, dtype=np.float64)
         if w.shape != (self.dims,):
             raise ValueError(f"权重维度应为 {self.dims}，收到 {w.shape}")
         grad, loss = linear_grad_and_loss(self.x, self.y, w)
+        self.gradient_computes += 1
         candidate = grad + self.residual
         items = local_topk(candidate, k)
 
@@ -446,6 +521,7 @@ class WorkerCompressor:
         self._pending_candidate = candidate.copy()
         self.last_candidate = candidate.copy()
         self.last_loss = loss
+        self.latest_round = int(round_id)
         self.last_round_id = int(round_id)
         self.rounds_served += 1
         return items, loss, candidate
@@ -471,7 +547,13 @@ class WorkerCompressor:
             "n_samples": int(self.x.shape[0]),
             "scale": WORKER_SCALES[self.worker_id],
             "offline": bool(self.offline),
+            "epoch": int(self.epoch),
+            "latest_round": int(self.latest_round),
             "rounds_served": self.rounds_served,
+            "gradient_computes": self.gradient_computes,
+            "ack_applied_count": self.ack_applied_count,
+            "stale_rejected": self.stale_rejected,
+            "stale_rejected_bytes": self.stale_rejected_bytes,
             "rx_bytes": self.rx_bytes,
             "tx_bytes": self.tx_bytes,
             "last_round_id": self.last_round_id,

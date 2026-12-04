@@ -10,8 +10,16 @@
 
 > 结论先行（本机实测，K=4）：单轮稀疏交换实际正文 **1178 B（首轮）/ 1186 B
 > （稳态）**，而两端完整梯度回报基线为 **1318 B**；推荐上限 **1250 B < 1318 B**
-> 即可完成更新。端到端自测 **206 项断言全部通过**，核心单测 **5/5 通过**；
-> 连续 12 轮平均损失 **84.73 → 36.99**；失败 → 重试路径逐项验证通过。
+> 即可完成更新。端到端自测 **206 项断言全部通过**，核心单测 **8/8 通过**；
+> 迟到消息专项测试 **47/47 通过**；连续 12 轮平均损失 **84.73 → 36.99**；
+> 失败 → 重试、迟到查询/回报、reset 旧训练隔离路径逐项验证通过。
+
+> **v1.1 轮次防错乱修复**：卡 0 查询超时后，重试轮与下一轮均已提交时，迟到的
+> 原查询不再能顶掉卡端待确认候选。卡端新增**训练代号 epoch + 最新轮号
+> `latest_round` 双守卫**：落后轮号查询返回 `409 stale_round`、reset 后旧训练
+> 查询（即使轮号更大）返回 `410 stale_epoch`，拒绝时残量与待确认候选原样保留、
+> 最新轮号不回退；同轮重试允许改 K，卡端按新 K 回报且上一轮 ack 只结算一次。
+> 详见第 3.7 节与第 4 节实测。
 
 ---
 
@@ -69,6 +77,24 @@ docker compose --profile test run --rm selftest
    `GET /v1/state` 可见 `step`/`weights` 未变；`POST /v1/control/reconnect`
    `{"worker": 1}` 后再次 `POST /v1/round` 即成功（失败后再试）。
 
+5. **延迟/迟到消息演练（本地暂扣查询或回报）**——暂扣端点在卡片进程上：
+
+   ```bash
+   # 暂扣 worker0 下一条轮 0 的梯度查询（一次性规则，重试不会再被暂扣）
+   curl -s -X POST localhost:8001/v1/control/hold \
+     -H 'Content-Type: application/json' -d '{"phase":"query","round":0}'
+   curl -s -X POST localhost:8000/v1/round          # 协调端等到超时，整轮失败
+   curl -s -X POST localhost:8000/v1/round          # 立即重试：成功提交轮 0
+   curl -s -X POST localhost:8000/v1/round          # 再提交轮 1
+   curl -s localhost:8001/v1/control/hold           # 查看仍暂扣在卡端的消息
+   curl -s -X POST localhost:8001/v1/control/hold/release   # 放行迟到的原查询
+   curl -s localhost:8001/v1/state | python -m json.tool     # stale_rejected=1，状态不变
+   ```
+
+   放行后迟到的轮 0 查询被卡端 `409 stale_round` 拒绝（残量、待确认候选、
+   `latest_round` 全部不变）；`phase="report"` 则只暂扣回报，用于模拟
+   “卡端算完后回报超时，改 K 重试”。
+
 等价 curl：
 
 ```bash
@@ -78,6 +104,15 @@ curl -s -X POST localhost:8000/v1/round | python -m json.tool
 curl -s localhost:8000/v1/state | python -m json.tool
 curl -s -X POST localhost:8000/v1/control/disconnect -H 'Content-Type: application/json' -d '{"worker":1}'
 curl -s -X POST localhost:8000/v1/control/reconnect  -H 'Content-Type: application/json' -d '{"worker":1}'
+```
+
+迟到消息专项测试（覆盖 stale_round / stale_epoch / 回报超时改 K 三场景）：
+
+```bash
+# 本地三进程
+python scripts/test_stale.py
+# Compose
+docker compose --profile test run --rm stale-test
 ```
 
 ---
@@ -90,10 +125,13 @@ curl -s -X POST localhost:8000/v1/control/reconnect  -H 'Content-Type: applicati
 ```bash
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
+# 超时演练可调小协调端单次交换超时（默认 10s）：
+export SCT_HTTP_TIMEOUT=3
 bash scripts/run_local.sh          # 起 coordinator:8000 / worker0:8011 / worker1:8012
 python scripts/selftest.py         # 默认即指向上述端口
+python scripts/test_stale.py       # 迟到消息/轮次防错乱专项测试
 bash scripts/stop_local.sh         # 停止
-# 单元测试（协议/选择/残量）
+# 单元测试（协议/选择/残量/轮次守卫）
 python tests/test_core.py          # 或 pytest -q tests
 ```
 
@@ -197,37 +235,99 @@ K=4 一轮 4 个正文的合计：
     恢复重试后步号 4→5，选择/更新公式/字节账全部核对通过。
 - 也可以用进程级方式演练：`docker compose stop worker1`（连接直接失败），
   再 `docker compose start worker1` 后重试。
+- **迟到消息（v1.1 新增）**：卡端轮次双守卫把迟到查询挡在状态机之外——
+  同代落后轮号 → `409 stale_round`（协调端记录 `stale_round_rejected`），
+  跨 epoch（reset 后旧训练，轮号再大也拒）→ `410 stale_epoch`
+  （协调端记录 `stale_epoch_rejected`）；两类拒绝都不改残量/候选/最新轮号，
+  协调端不提交。本地用 worker 的 `/v1/control/hold` 暂扣端点确定性复现，
+  见 3.7 节。
 
 ### 3.6 可观测接口
 
 - `GET /v1/state`：`step`、64 维 `weights`、`selected_last`（含 rank/worker/dim/value）、
-  最近损失、`total_comm_bytes`、成功/失败轮计数、下一轮将携带的 ack。
+  最近损失、`total_comm_bytes`、成功/失败轮计数、下一轮将携带的 ack、`epoch`。
 - `GET /v1/rounds?limit=`：每轮完整记录（计划/实际字节、4 条正文台账、
-  入选项、损失、更新范数、失败原因与错误详情、时间戳）。
+  入选项、损失、更新范数、失败原因与错误详情、时间戳、`epoch`）。
 - `GET /v1/estimate?k=`：任意 K 的精确字节预算与完整梯度基线。
 - `GET /v1/workers`：协调端探测两 worker 的可达性与 offline 标志。
 - worker 侧 `GET /v1/state`：完整残量向量与范数、`rx_bytes/tx_bytes`、
-  服务轮数、`offline`；`POST /v1/debug/candidate` 用给定权重纯计算
-  `g / r / c`（独立校验用，不改状态）。
+  服务轮数、`offline`、`epoch/latest_round`、`gradient_computes`（实际梯度
+  计算次数）、`ack_applied_count`（ack 实际结算次数）、`stale_rejected(_bytes)`；
+  `POST /v1/debug/candidate` 用给定权重纯计算 `g / r / c`（独立校验用，不改状态）。
+
+### 3.7 轮次防错乱：迟到查询/回报的双守卫（v1.1 修复）
+
+**修复前的缺陷**：worker 的 `/v1/gradient` 对任何送达的查询都无条件执行
+`serve_query`，并用查询携带的（可能过时的）权重覆盖 `_pending_round /
+_pending_candidate`。卡 0 原查询超时、协调端已提交重试轮与下一轮之后，迟到的
+原查询会把卡端**待确认候选顶成旧值**；下一轮 ack 到达时 `_apply_ack` 找不到
+匹配的 pending 轮，残量推进被静默跳过，再下一轮的候选与全局权重就此跑偏，
+且没有任何报错。
+
+**修复后的状态机**（`app/core.py: WorkerCompressor`，协议帧布局与每轮正文字节
+上限完全不变，epoch 走 HTTP 头 `X-SCT-Epoch` 传递、不占帧正文）：
+
+1. **训练代号 epoch（防 reset 旧训练）**：协调端每次 `POST /v1/control/reset`
+   先把 `state.epoch += 1`，再随 worker reset 请求下发；worker 切换到新代号、
+   残量/计数清零、`latest_round=-1`。非当前 epoch 的查询一律返回
+   **HTTP 410 `stale_epoch`**——**即使它的轮号比当前最新轮号更大**。
+2. **最新轮号单调守卫（防迟到同代查询）**：worker 记录 `latest_round`，
+   只接受 `round_id >= latest_round` 的查询；落后者返回 **HTTP 409
+   `stale_round`**。命中任一守卫时**残量、待确认候选、最新轮号全部原样保留**，
+   被拒正文不计入训练 `rx/tx_bytes`，单独累计 `stale_rejected(_bytes)`。
+3. **同轮重试语义**：`round_id == latest_round` 视为同一步的重试而放行，
+   **允许改变 K**——worker 用查询里的新 K 重新计算并回报（`gradient_computes`
+   如实 +1）；ack 仍由 `applied_ack_round` 去重，同一份上一轮 ack **只结算一次**，
+   残量不会双重推进。
+4. **协调端侧**：每个查询帧带 `X-SCT-Epoch` 头；收到 409/410 时整轮失败、
+   原因分别记为 `stale_round_rejected / stale_epoch_rejected`，协调端
+   `step/w/selected` 不提交。`POST /v1/round` 的回包字段保持不变（仅额外
+   附带 `epoch`），每轮正文字节上限与 1178/1186 B 账目不变。
+5. **本地延迟注入（暂扣）**：worker 新增
+   `POST /v1/control/hold {"phase":"query"|"report","round":?}`、
+   `POST /v1/control/hold/release`、`GET /v1/control/hold`。规则一次性生效：
+   暂扣 query 时协调端按读超时失败、消息留在卡端，稍后放行即确定性复现
+   “迟到原查询”；暂扣 report 时查询照常算完、只压住回报，复现
+   “算完后回报超时 → 改 K 重试”。reset 会自动放行所有暂扣消息，避免请求泄漏。
 
 ---
 
 ## 4. 实测记录（2026-12-04，本沙箱）
 
 环境：Debian 12 (Python 3.11.2)，NumPy 2.4.6 / FastAPI 0.165.1 /
-Starlette 1.10.0 / Uvicorn 0.55.0 / httpx 0.29.0 / Pydantic 2.14.4；
+Starlette 1.10.0 / Uvicorn 0.34.2 / httpx 0.29.0 / Pydantic 2.14.4；
 12 核 / 15 GB。三进程以 `scripts/run_local.sh` 真实启动（与 Compose 相同的
-uvicorn + 同一份 `app/` 代码）。
+uvicorn + 同一份 `app/` 代码，超时演练用 `SCT_HTTP_TIMEOUT=3`）。
 
-**单元测试**：`python tests/test_core.py` → `5/5 通过`
-（帧往返与尺寸、tie-break、300 组选择等价、残量递推/清零/幂等、K=4 字节账）。
+> 说明：本环境用 get-pip 引导的全新虚拟环境中，pip 解析到 Uvicorn 0.55，
+> 它与 FastAPI 0.165 的 native telemetry 存在 `get_logger` 签名不兼容
+> （所有请求 500）。已在 `requirements.txt` 把 uvicorn 钉为 `>=0.29,<0.35`，
+> 并在两个 FastAPI 应用上显式 `telemetry={tracing/metrics/logs: False}`
+> （对旧版 FastAPI 自动回退），不影响任何业务接口。
+
+**单元测试**：`python tests/test_core.py` → `8/8 通过`
+（帧往返与尺寸、tie-break、300 组选择等价、残量递推/清零/幂等、K=4 字节账，
+外加 stale_round 拒绝且候选保留、stale_epoch 即使轮号更大也拒绝、
+同轮换 K 重试与 ack 只结算一次三组新用例）。
 
 **端到端自测**：`python scripts/selftest.py` →
-**`206 通过 / 0 失败`**（日志 `/tmp/selftest_run2.log`，脚本在任意干净
-栈上可重复执行，开头自动 reset）。覆盖：OpenAPI/docs 可达、配置校验 422、
-配额拒绝且零发送、首轮量级比、每轮选择与暴力 Top-K 一致、权重更新公式
-（误差 0）、字节台账三方对账（协调端记录 vs 两端 `rx/tx_bytes`）、
-12 轮连续训练收敛、两类失联故障的原子性与恢复重试。
+**`206 通过 / 0 失败`**（脚本在任意干净栈上可重复执行，开头自动 reset）。
+覆盖：OpenAPI/docs 可达、配置校验 422、配额拒绝且零发送、首轮量级比、
+每轮选择与暴力 Top-K 一致、权重更新公式（误差 0）、字节台账三方对账
+（协调端记录 vs 两端 `rx/tx_bytes`）、12 轮连续训练收敛、两类失联故障的
+原子性与恢复重试。
+
+**迟到消息专项测试**：`python scripts/test_stale.py` →
+**`47 通过 / 0 失败`**，三场景关键实测：
+
+| 场景 | 注入方式 | 实测结果 |
+|---|---|---|
+| A. 旧查询在后续轮提交后送达 | 暂扣 worker0 轮0 query；协调端 3 s ReadTimeout；重试轮0、轮1 提交后放行 | 迟到查询被 `409 stale_round` 拒绝，`stale_rejected=1`、`latest_round` 仍为 1 不回退、残量范数 35.242060 逐分量不变、ack 结算/服务轮数/计算次数不变；随后轮2 与无延迟基线的 3 轮入选项**逐对相同**、权重 `max\|Δw\|=0.00e+00` |
+| B. reset 后旧训练查询（轮号更大） | reset 推进 epoch 后，用旧 `X-SCT-Epoch` 手工重放轮9 查询 | 两次均 `410 stale_epoch`（轮 9 > 最新轮 0 仍拒绝）；新训练轮0 正常提交，`latest_round` 不被旧查询带大 |
+| C. 回报超时后改 K 重试 | 暂扣 worker0 轮0 report（查询已算完）；K=4→6 重试 | 超时点 `gradient_computes=1, tx=0, rx=530`；重试按 K=6 回报 6 项，**实际梯度计算次数=2**、同轮重试 `latest_round` 仍为 0；下一轮 ack **只结算 1 次**（`ack_applied_count=1`）；2 轮入选项/权重与无延迟 K=6 基线完全一致 |
+
+12 轮 K=4 轨迹、故障字节账等历史实测数据与修复前完全一致（协议帧与字节账
+未改动），见下文存档表格。
 
 **K=4 连续 12 轮实测轨迹**（loss 为两端在更新前权重处的平均 MSE）：
 
@@ -275,15 +375,16 @@ K=4、lr=0.02 跑 40 轮损失 84.73→3.38、64 维全覆盖；200 轮 →0.024
 ├── requirements.txt
 ├── .dockerignore / .gitignore
 ├── app/
-│   ├── core.py             # 数据/梯度/二进制协议/全局Top-K/残量状态机/字节预算
-│   ├── worker.py           # 卡片端 FastAPI 进程（端口 8000，SCT_WORKER_ID 区分）
-│   └── coordinator.py      # 协调端 FastAPI 进程（配置/编排/记账/故障注入/查询）
+│   ├── core.py             # 数据/梯度/二进制协议/全局Top-K/残量状态机/字节预算/轮次双守卫
+│   ├── worker.py           # 卡片端 FastAPI（端口 8000，SCT_WORKER_ID 区分；含暂扣延迟注入）
+│   └── coordinator.py      # 协调端 FastAPI（配置/编排/记账/故障注入/epoch 代号/查询）
 ├── scripts/
 │   ├── run_local.sh        # 本机三进程启动（无 Docker 时的实测路径）
 │   ├── stop_local.sh
-│   └── selftest.py         # 206 项端到端断言（Compose 与本地通用）
+│   ├── selftest.py         # 206 项端到端断言（Compose 与本地通用）
+│   └── test_stale.py       # 47 项迟到消息/轮次防错乱专项测试（stale_round/epoch、改K重试）
 └── tests/
-    └── test_core.py        # 5 组核心单元测试（可直接运行或 pytest）
+    └── test_core.py        # 8 组核心单元测试（可直接运行或 pytest）
 ```
 
 ---
@@ -292,19 +393,23 @@ K=4、lr=0.02 跑 40 轮损失 84.73→3.38、64 维全覆盖；200 轮 →0.024
 
 1. **本沙箱无 Docker 守护进程**（无 `docker`/`podman`/socket，且非 root），
    因此未在此环境实际执行 `docker compose build/up`；已完成 Compose YAML
-   解析校验，且三个服务用与容器内完全相同的 uvicorn 命令、同一份 `app/`
-   在本机进程模式下通过全部自测。在装有 Docker 的机器上按第 1 节即可启动；
-   建议首次在目标环境跑 `docker compose --profile test run --rm selftest` 复核。
+   解析校验（含新增 `stale-test` profile 服务），且三个服务用与容器内完全
+   相同的 uvicorn 命令、同一份 `app/` 在本机进程模式下通过全部自测
+   （206 + 47 项断言、8 组单测）。在装有 Docker 的机器上按第 1 节即可启动；
+   建议首次在目标环境跑 `docker compose --profile test run --rm selftest`
+   与 `docker compose --profile test run --rm stale-test` 复核。
 2. **未接真实 GPU / 真实传感器**：按题意用 NumPy CPU 进程模拟两张卡；
    数据为固定种子的合成标定分片（两端尺度差异是刻意构造的演示属性）。
    落地时 worker 可换成 CUDA 上的 NumPy/CuPy 或 PyTorch，`core.py` 的
-   协议与选择/残量逻辑不变，字节账仍按帧正文精确计算。
+   协议与选择/残量/轮次守卫逻辑不变，字节账仍按帧正文精确计算。
 3. **残量为进程内存态**：`/v1/control/reset` 与容器重建会清零；
    `docker compose stop/start` 重启单个 worker 后该端残量归零（训练继续、
-   选择仍正确，只是丢失历史压缩累积）。如需崩溃续训，可把残量/候选
-   快照落盘或由协调端托管。
-4. **协议为自有二进制帧**：目标是字节确定、记账严格；未做 TLS/鉴权，
-   生产部署应放在可信内网或加 mTLS/反向代理。
+   选择仍正确，只是丢失历史压缩累积）。当前 epoch 也在内存中，容器级重启
+   后协调端与 worker 的代号需要重新对齐（协调端 reset 一次即可）；
+   如需崩溃续训，可把残量/候选/epoch 快照落盘或由协调端托管。
+4. **协议为自有二进制帧**：目标是字节确定、记账严格；epoch 走 HTTP 头
+   `X-SCT-Epoch` 传输而不进帧正文，保证 1178/1186 B 字节账不变；
+   未做 TLS/鉴权，生产部署应放在可信内网或加 mTLS/反向代理。
 5. **超小 cap 的可用性下限**由权重查询体积决定（f64×64=512 B/端）：
    K=4 下 cap 需 ≥1178（首轮）/1186（稳态）才能提交；`GET /v1/estimate`
    与 `POST /v1/config` 的返回会给出精确 required bytes，配额不足时系统
@@ -312,3 +417,10 @@ K=4、lr=0.02 跑 40 轮损失 84.73→3.38、64 维全覆盖；200 轮 →0.024
    权重版本号+按需同步来进一步压低基线。
 6. 学习率目前是全局常量（默认 0.02，可经 `SCT_LR` 或 config 的
    `learning_rate` 调整）；未实现学习率调度与多轮评估指标落库。
+7. **轮次守卫的边界**：当前只拒绝 `round_id < latest_round` 的同代迟到查询；
+   `round_id > latest_round + 1` 的“跳号”查询在正常协调端编排下不会出现，
+   如未来允许多路并发编排，应再加跳号拒绝。暂扣机制默认
+   `SCT_HOLD_MAX_WAIT=120s` 自动放行，防止测试异常时请求永久挂住。
+8. **迟到回报**目前靠轮次守卫在“下一轮查询”层面拦截（同轮重试的旧回报由
+   协调端 `protocol_mismatch` 校验 round/worker 丢弃）；若后续引入异步
+   回报通道，可在回报帧侧补同样的 epoch/round 双守卫。

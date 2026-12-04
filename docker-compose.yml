@@ -51,6 +51,8 @@ services:
       SCT_WORKER1_URL: "http://worker1:8000"
       SCT_LR: "0.02"
       SCT_DEFAULT_CAP: "1250"
+      # 单次梯度交换 HTTP 超时（秒）；做暂扣/超时演练时可调小
+      SCT_HTTP_TIMEOUT: "10"
       PYTHONUNBUFFERED: "1"
     ports:
       - "8000:8000"   # 协调端 /docs 与训练 API
@@ -75,6 +77,31 @@ services:
     command:
       - python
       - scripts/selftest.py
+      - --base-url
+      - http://coordinator:8000
+      - --worker0-url
+      - http://worker0:8000
+      - --worker1-url
+      - http://worker1:8000
+    depends_on:
+      coordinator:
+        condition: service_healthy
+      worker0:
+        condition: service_healthy
+      worker1:
+        condition: service_healthy
+    environment:
+      PYTHONUNBUFFERED: "1"
+
+  # 迟到消息/轮次防错乱专项测试：
+  # docker compose --profile test run --rm stale-test
+  stale-test:
+    image: sensor-cal-training:latest
+    build: .
+    profiles: ["test"]
+    command:
+      - python
+      - scripts/test_stale.py
       - --base-url
       - http://coordinator:8000
       - --worker0-url

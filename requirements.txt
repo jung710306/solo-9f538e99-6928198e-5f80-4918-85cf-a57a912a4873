@@ -1,5 +1,7 @@
 numpy>=1.26,<3
 fastapi>=0.110
-uvicorn[standard]>=0.29
+# uvicorn 0.35 之前的遥测/ASGI 路径与 FastAPI 0.165 的 native telemetry 存在兼容问题
+# （get_logger 签名不匹配导致所有请求 500），上限钉在 0.34.x。
+uvicorn[standard]>=0.29,<0.35
 httpx>=0.27
 pydantic>=2.5

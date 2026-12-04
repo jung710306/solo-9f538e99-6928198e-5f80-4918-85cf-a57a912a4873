@@ -1,0 +1,92 @@
+# 双卡（两个独立进程）高维传感器标定 Top-K 稀疏训练系统
+# 启动：docker compose up --build
+# 文档：http://localhost:8000/docs （协调端）
+# 自测：docker compose --profile test run --rm selftest
+services:
+  worker0:
+    build: .
+    image: sensor-cal-training:latest
+    container_name: sct-worker0
+    command: ["uvicorn", "app.worker:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      SCT_WORKER_ID: "0"
+      SCT_DIMS: "64"
+      PYTHONUNBUFFERED: "1"
+    ports:
+      - "8001:8000"   # 直接访问卡片0 的 /docs 与 /v1/state（调试/对账）
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).status == 200 else 1)"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
+    restart: unless-stopped
+
+  worker1:
+    build: .
+    image: sensor-cal-training:latest
+    container_name: sct-worker1
+    command: ["uvicorn", "app.worker:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      SCT_WORKER_ID: "1"
+      SCT_DIMS: "64"
+      PYTHONUNBUFFERED: "1"
+    ports:
+      - "8002:8000"   # 直接访问卡片1 的 /docs 与 /v1/state（调试/对账）
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).status == 200 else 1)"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
+    restart: unless-stopped
+
+  coordinator:
+    build: .
+    image: sensor-cal-training:latest
+    container_name: sct-coordinator
+    command: ["uvicorn", "app.coordinator:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      SCT_WORKER0_URL: "http://worker0:8000"
+      SCT_WORKER1_URL: "http://worker1:8000"
+      SCT_LR: "0.02"
+      SCT_DEFAULT_CAP: "1250"
+      PYTHONUNBUFFERED: "1"
+    ports:
+      - "8000:8000"   # 协调端 /docs 与训练 API
+    depends_on:
+      worker0:
+        condition: service_healthy
+      worker1:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).status == 200 else 1)"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
+    restart: unless-stopped
+
+  # 端到端自测：docker compose --profile test run --rm selftest
+  selftest:
+    image: sensor-cal-training:latest
+    build: .
+    profiles: ["test"]
+    command:
+      - python
+      - scripts/selftest.py
+      - --base-url
+      - http://coordinator:8000
+      - --worker0-url
+      - http://worker0:8000
+      - --worker1-url
+      - http://worker1:8000
+    depends_on:
+      coordinator:
+        condition: service_healthy
+      worker0:
+        condition: service_healthy
+      worker1:
+        condition: service_healthy
+    environment:
+      PYTHONUNBUFFERED: "1"
